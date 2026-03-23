@@ -4,6 +4,7 @@ export function buildPersonaGenerationPrompt(
   constraints: PersonaConstraints,
   count: number,
   topic?: string,
+  existingNames?: string[],
 ): string {
   const constraintParts: string[] = [];
 
@@ -122,5 +123,9 @@ CRITICAL:
 - Names should be realistic and culturally appropriate for their background
 - Backgrounds should include specific details that make them feel real
 - All numerical trait values must be between 1 and 10
-- Do NOT make everyone agreeable and positive — include difficult, skeptical, quiet, and opinionated personalities`;
+- Do NOT make everyone agreeable and positive — include difficult, skeptical, quiet, and opinionated personalities${existingNames && existingNames.length > 0 ? `
+
+== EXISTING NAMES (DO NOT REUSE) ==
+The following names are already in use. You MUST generate completely different names — do not duplicate or slightly vary any of these:
+${existingNames.join(', ')}` : ''}`;
 }

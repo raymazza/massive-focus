@@ -7,6 +7,7 @@ interface GenerateRequest {
   count: number;
   modelId: string;
   topic?: string;
+  existingNames?: string[];
 }
 
 export async function POST(req: NextRequest) {
@@ -17,7 +18,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const body: GenerateRequest = await req.json();
-    const { constraints, count, modelId, topic } = body;
+    const { constraints, count, modelId, topic, existingNames } = body;
 
     if (!count || count < 1 || count > 25) {
       return NextResponse.json(
@@ -32,6 +33,7 @@ export async function POST(req: NextRequest) {
       constraints,
       count,
       topic,
+      existingNames,
     );
 
     return NextResponse.json({ personas });

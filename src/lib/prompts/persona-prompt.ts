@@ -1,4 +1,5 @@
 import type { Persona } from '@/types/persona';
+import type { UploadedMaterial } from '@/types/materials';
 
 function describeOcean(trait: string, value: number, lowDesc: string, highDesc: string): string {
   if (value <= 3) return `Low ${trait} (${value}/10): ${lowDesc}`;
@@ -80,7 +81,29 @@ function buildAntiSycophancyInstructions(persona: Persona): string {
   return instructions.join('\n');
 }
 
-export function buildPersonaSystemPrompt(persona: Persona, topic: string): string {
+/**
+ * Builds a context section from text-based materials (documents, spreadsheets, etc.)
+ * Images are handled separately via multi-modal messages.
+ */
+export function buildMaterialsContext(materials: UploadedMaterial[]): string {
+  const textMaterials = materials.filter((m) => m.fileType !== 'image');
+  if (textMaterials.length === 0) return '';
+
+  const sections = textMaterials.map((m) => {
+    // Truncate each material to ~8k chars to avoid overloading context
+    const content = m.content.length > 8000
+      ? m.content.slice(0, 8000) + '\n[... content truncated ...]'
+      : m.content;
+    return `--- ${m.fileName} (${m.fileType}) ---\n${content}`;
+  });
+
+  return `\n\n== REFERENCE MATERIALS ==
+The moderator has provided the following reference documents for this focus group. Use them to inform your responses when relevant — refer to specific details, data, or claims from these documents as a real person who has been shown this material would.
+
+${sections.join('\n\n')}`;
+}
+
+export function buildPersonaSystemPrompt(persona: Persona, topic: string, materials?: UploadedMaterial[]): string {
   const { demographics: d, psychographics: p, behavioral: b } = persona;
 
   const incomeLabels: Record<string, string> = {
@@ -137,7 +160,7 @@ ${buildConversationalDirections(persona)}
 9. Do NOT break character to explain your reasoning as an AI. You are a real person.
 10. Do NOT be uniformly positive or agreeable. Real focus group participants have nuanced, mixed, and sometimes negative views.
 
-${buildAntiSycophancyInstructions(persona)}`;
+${buildAntiSycophancyInstructions(persona)}${materials && materials.length > 0 ? buildMaterialsContext(materials) : ''}`;
 }
 
 export function buildHiddenOpinionSeed(persona: Persona, topic: string): string {

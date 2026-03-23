@@ -1,4 +1,5 @@
 import type { Persona } from './persona';
+import type { UploadedMaterial } from './materials';
 
 export type SessionMode = 'live' | 'async';
 export type SessionStatus = 'draft' | 'active' | 'completed' | 'archived';
@@ -20,6 +21,7 @@ export interface LiveSessionConfig {
   modelId: string;
   temperature: number;
   sessionStructure: SessionStructure;
+  materials?: UploadedMaterial[];
 }
 
 export type AsyncPromptType =
@@ -60,6 +62,7 @@ export interface AsyncSessionConfig {
   temperature: number;
   promptSets: PromptSet[];
   allowPeerInteraction: boolean;
+  materials?: UploadedMaterial[];
 }
 
 export type SessionConfig = LiveSessionConfig | AsyncSessionConfig;

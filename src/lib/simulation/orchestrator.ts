@@ -1,5 +1,7 @@
 import type { Persona } from '@/types/persona';
 import type { Message } from '@/types/session';
+import type { UploadedMaterial } from '@/types/materials';
+import type { OpenRouterContentPart } from '@/types/openrouter';
 
 /**
  * Determines the order in which participants respond to a question.
@@ -67,6 +69,7 @@ export function getSuggestedResponseLength(persona: Persona): { min: number; max
  * Builds the conversation context for a specific participant's API call.
  * Includes their system prompt, recent conversation history, and any
  * messages from the current round (from prior speakers).
+ * Supports multi-modal content when image materials are provided.
  */
 export function buildParticipantContext(
   systemPrompt: string,
@@ -74,10 +77,26 @@ export function buildParticipantContext(
   currentQuestion: string,
   currentRoundMessages: Message[],
   maxHistoryMessages = 30,
-): { role: 'system' | 'user' | 'assistant'; content: string }[] {
-  const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
+  imageMaterials?: UploadedMaterial[],
+): { role: 'system' | 'user' | 'assistant'; content: string | OpenRouterContentPart[] }[] {
+  const messages: { role: 'system' | 'user' | 'assistant'; content: string | OpenRouterContentPart[] }[] = [
     { role: 'system', content: systemPrompt },
   ];
+
+  // If there are image materials, inject them as a multi-modal user message
+  // right after the system prompt so the participant can "see" them
+  if (imageMaterials && imageMaterials.length > 0) {
+    const imageParts: OpenRouterContentPart[] = [
+      { type: 'text', text: 'The moderator has provided the following visual materials for this focus group. Study them carefully — you will be asked about them during the discussion.' },
+      ...imageMaterials.map((img): OpenRouterContentPart => ({
+        type: 'image_url',
+        image_url: { url: img.content, detail: 'auto' },
+      })),
+    ];
+    messages.push({ role: 'user', content: imageParts });
+    // Acknowledge seeing the images so the model knows they were received
+    messages.push({ role: 'assistant', content: 'I\'ve reviewed the materials provided.' });
+  }
 
   // Add recent history (sliding window)
   const recentHistory = conversationHistory.slice(-maxHistoryMessages);

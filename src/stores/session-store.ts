@@ -103,7 +103,8 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
       const lastMsg = messages[messages.length - 1];
 
       if (lastMsg && lastMsg.participantId === participantId && lastMsg.isStreaming) {
-        messages[messages.length - 1] = { ...lastMsg, content };
+        // Append the new chunk to the existing content (content is a delta, not full text)
+        messages[messages.length - 1] = { ...lastMsg, content: lastMsg.content + content };
       } else {
         messages.push({
           id: generateId(),

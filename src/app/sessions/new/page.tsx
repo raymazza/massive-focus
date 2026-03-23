@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect, Suspense } from 'react';
+import { useState, useCallback, useEffect, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useSettingsStore } from '@/stores/settings-store';
 import type { SavedAudience } from '@/stores/settings-store';
@@ -10,7 +10,11 @@ import { QUICK_START_TEMPLATES } from '@/types/persona-constraints';
 import type { PersonaConstraints } from '@/types/persona-constraints';
 import type { Persona } from '@/types/persona';
 import type { SessionMode, LiveSessionConfig, AsyncSessionConfig, SessionStructure, PromptSet } from '@/types/session';
+import type { UploadedMaterial } from '@/types/materials';
 import { generateId } from '@/lib/utils/id';
+import { processFile } from '@/lib/file-processing/processor';
+import { FileUploadZone } from '@/components/upload/FileUploadZone';
+import { MaterialsList } from '@/components/upload/MaterialsList';
 
 const AUDIENCE_THINKING_PHRASES = [
   'Analyzing your research topic...',
@@ -152,6 +156,20 @@ function NewSessionWizard() {
     keyQuestions: [],
     closingQuestions: [],
   });
+
+  // Research materials
+  const [materials, setMaterials] = useState<UploadedMaterial[]>([]);
+  const [materialError, setMaterialError] = useState('');
+  const [isAnalyzingMaterials, setIsAnalyzingMaterials] = useState(false);
+
+  // Track whether user has manually edited fields (so AI auto-fill doesn't overwrite)
+  const topicManuallyEdited = useRef(false);
+  const descriptionManuallyEdited = useRef(false);
+  const objectivesManuallyEdited = useRef(false);
+
+  // Question import
+  const [isImportingQuestions, setIsImportingQuestions] = useState(false);
+  const [importError, setImportError] = useState('');
 
   // Async prompt sets
   const [promptSets, setPromptSets] = useState<PromptSet[]>([]);
@@ -336,6 +354,31 @@ function NewSessionWizard() {
   async function handleGenerateQuestions() {
     setIsGeneratingQuestions(true);
     try {
+      const res = await fetch('/api/questions/generate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-openrouter-key': apiKey,
+        },
+        body: JSON.stringify({
+          topic,
+          description,
+          objectives: objectives.filter(Boolean),
+          modelId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to generate questions');
+
+      setSessionStructure({
+        warmUpQuestions: data.warmUpQuestions || [],
+        transitionQuestions: data.transitionQuestions || [],
+        keyQuestions: data.keyQuestions || [],
+        closingQuestions: data.closingQuestions || [],
+      });
+    } catch (error) {
+      console.error('Failed to generate questions via AI:', error);
+      // Fallback to template-based approach
       setSessionStructure({
         warmUpQuestions: [`Tell us your name and what you do. What's been on your mind lately?`],
         transitionQuestions: [
@@ -350,6 +393,76 @@ function NewSessionWizard() {
       });
     } finally {
       setIsGeneratingQuestions(false);
+    }
+  }
+
+  async function handleAnalyzeMaterials(allMaterials: UploadedMaterial[]) {
+    // Only analyze text materials (images have no extractable topic info)
+    const textMaterials = allMaterials.filter((m) => m.fileType !== 'image');
+    if (textMaterials.length === 0) return;
+
+    setIsAnalyzingMaterials(true);
+    try {
+      const res = await fetch('/api/materials/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-openrouter-key': apiKey,
+        },
+        body: JSON.stringify({
+          materialTexts: textMaterials.map((m) => ({
+            fileName: m.fileName,
+            content: m.content,
+          })),
+          modelId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to analyze materials');
+
+      // Only fill fields the user hasn't manually edited
+      if (!topicManuallyEdited.current && data.topic) {
+        setTopic(data.topic);
+      }
+      if (!descriptionManuallyEdited.current && data.description) {
+        setDescription(data.description);
+      }
+      if (!objectivesManuallyEdited.current && data.objectives?.length) {
+        setObjectives(data.objectives);
+      }
+    } catch (err) {
+      // Silently fail — auto-fill is a convenience, not critical
+      console.warn('Materials analysis failed:', err);
+    } finally {
+      setIsAnalyzingMaterials(false);
+    }
+  }
+
+  async function handleImportQuestions(file: File) {
+    setIsImportingQuestions(true);
+    setImportError('');
+    try {
+      const material = await processFile(file);
+      const res = await fetch('/api/questions/extract', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-openrouter-key': apiKey,
+        },
+        body: JSON.stringify({
+          documentText: material.content,
+          topic,
+          objectives: objectives.filter(Boolean),
+          modelId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to extract questions');
+      setSessionStructure(data.questions);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to import questions');
+    } finally {
+      setIsImportingQuestions(false);
     }
   }
 
@@ -374,6 +487,7 @@ function NewSessionWizard() {
         modelId,
         temperature: 0.75,
         sessionStructure,
+        ...(materials.length > 0 && { materials }),
       };
       const session = createSession(config);
       router.push(`/sessions/${session.id}`);
@@ -397,6 +511,7 @@ function NewSessionWizard() {
           })),
         }],
         allowPeerInteraction,
+        ...(materials.length > 0 && { materials }),
       };
       const session = createSession(config);
       router.push(`/sessions/${session.id}/async`);
@@ -511,13 +626,51 @@ function NewSessionWizard() {
           <p className="text-sm text-text-secondary mb-6">What are you testing or exploring?</p>
 
           <div className="space-y-5">
+            {/* Research Materials Upload — first, so AI can pre-fill fields below */}
+            <div>
+              <label className="block text-sm font-medium text-text-secondary mb-1.5">Research Materials (optional)</label>
+              <p className="text-xs text-text-tertiary mb-2">Upload documents, images, or spreadsheets to provide context for the moderator and participants.</p>
+              <FileUploadZone
+                accept=".pdf,.docx,.txt,.md,.csv,.xlsx,.png,.jpg,.jpeg,.webp"
+                multiple
+                maxFiles={10}
+                onFilesProcessed={(newMaterials) => {
+                  const updatedMaterials = [...materials, ...newMaterials];
+                  setMaterials(updatedMaterials);
+                  setMaterialError('');
+                  // Trigger AI analysis to auto-fill topic/description/objectives
+                  handleAnalyzeMaterials(updatedMaterials);
+                }}
+                onError={setMaterialError}
+                label="Drop files here or click to browse"
+                description="PDF, DOCX, XLSX, CSV, TXT, MD, PNG, JPG, WEBP — max 10MB each"
+              />
+              {materialError && (
+                <p className="text-xs text-danger mt-1">{materialError}</p>
+              )}
+              <MaterialsList
+                materials={materials}
+                onRemove={(id) => setMaterials((prev) => prev.filter((m) => m.id !== id))}
+              />
+              {isAnalyzingMaterials && (
+                <div className="flex items-center gap-2 mt-2">
+                  <svg className="animate-spin h-3.5 w-3.5 text-accent shrink-0" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
+                  <span className="text-xs text-accent">Analyzing materials to suggest topic details...</span>
+                </div>
+              )}
+            </div>
+
             <div>
               <label className="block text-sm font-medium text-text-secondary mb-1.5">Topic</label>
               <input
                 value={topic}
-                onChange={(e) => setTopic(e.target.value)}
+                onChange={(e) => { setTopic(e.target.value); topicManuallyEdited.current = true; }}
                 placeholder="e.g., New plant-based protein snack bar for fitness enthusiasts"
-                className="w-full rounded-lg bg-surface-raised border border-border px-4 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                className={`w-full rounded-lg bg-surface-raised border px-4 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent transition-all duration-500 ${
+                  isAnalyzingMaterials && !topicManuallyEdited.current
+                    ? 'border-accent/50 ring-1 ring-accent/20 animate-pulse'
+                    : 'border-border'
+                }`}
               />
             </div>
 
@@ -525,10 +678,14 @@ function NewSessionWizard() {
               <label className="block text-sm font-medium text-text-secondary mb-1.5">Description (optional)</label>
               <textarea
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => { setDescription(e.target.value); descriptionManuallyEdited.current = true; }}
                 rows={6}
                 placeholder="Additional context about the product, concept, or idea being tested..."
-                className="w-full rounded-lg bg-surface-raised border border-border px-4 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent resize-y"
+                className={`w-full rounded-lg bg-surface-raised border px-4 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent resize-y transition-all duration-500 ${
+                  isAnalyzingMaterials && !descriptionManuallyEdited.current
+                    ? 'border-accent/50 ring-1 ring-accent/20 animate-pulse'
+                    : 'border-border'
+                }`}
               />
             </div>
 
@@ -543,11 +700,13 @@ function NewSessionWizard() {
                       const updated = [...objectives];
                       updated[i] = e.target.value;
                       setObjectives(updated);
+                      objectivesManuallyEdited.current = true;
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && i === objectives.length - 1) {
                         e.preventDefault();
                         setObjectives([...objectives, '']);
+                        objectivesManuallyEdited.current = true;
                         // Focus new input on next render
                         setTimeout(() => {
                           const inputs = document.querySelectorAll<HTMLInputElement>('[data-objective-input]');
@@ -557,11 +716,15 @@ function NewSessionWizard() {
                     }}
                     data-objective-input
                     placeholder={`Objective ${i + 1}`}
-                    className="flex-1 rounded-lg bg-surface-raised border border-border px-4 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
+                    className={`flex-1 rounded-lg bg-surface-raised border px-4 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent transition-all duration-500 ${
+                      isAnalyzingMaterials && !objectivesManuallyEdited.current
+                        ? 'border-accent/50 ring-1 ring-accent/20 animate-pulse'
+                        : 'border-border'
+                    }`}
                   />
                   {objectives.length > 1 && (
                     <button
-                      onClick={() => setObjectives(objectives.filter((_, j) => j !== i))}
+                      onClick={() => { setObjectives(objectives.filter((_, j) => j !== i)); objectivesManuallyEdited.current = true; }}
                       className="text-text-muted hover:text-danger px-2"
                     >
                       ×
@@ -570,7 +733,7 @@ function NewSessionWizard() {
                 </div>
               ))}
               <button
-                onClick={() => setObjectives([...objectives, ''])}
+                onClick={() => { setObjectives([...objectives, '']); objectivesManuallyEdited.current = true; }}
                 className="text-xs text-accent hover:text-accent-hover mt-1"
               >
                 + Add objective
@@ -829,7 +992,8 @@ function NewSessionWizard() {
               />
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center">
+              <div className="flex-1" />
               <button
                 onClick={handleGeneratePersonas}
                 disabled={isGenerating}
@@ -837,14 +1001,16 @@ function NewSessionWizard() {
               >
                 {`Generate ${participantCount} Personas`}
               </button>
-              <button
-                onClick={handleSaveCustomAudience}
-                className="rounded-lg border border-border px-4 py-2 text-xs text-text-secondary hover:text-text-primary hover:border-accent/40 transition-colors flex items-center gap-1.5"
-                title="Save current audience settings for reuse"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-                Save Audience
-              </button>
+              <div className="flex-1 flex justify-end">
+                <button
+                  onClick={handleSaveCustomAudience}
+                  className="rounded-lg border border-border px-4 py-2 text-xs text-text-secondary hover:text-text-primary hover:border-accent/40 transition-colors flex items-center gap-1.5"
+                  title="Save current audience settings for reuse"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                  Save Audience
+                </button>
+              </div>
             </div>
 
             {generateError && (
@@ -882,7 +1048,7 @@ function NewSessionWizard() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3">
                 {personas.map((persona, i) => {
                   const selected = selectedPersonaIds.has(persona.id);
                   const revealed = i < revealedCount;
@@ -893,15 +1059,20 @@ function NewSessionWizard() {
                   if (!revealed) {
                     return (
                       <div key={persona.id} className="rounded-xl border border-border-subtle p-4 animate-pulse">
-                        <div className="flex items-center gap-3 mb-3">
-                          <div className="w-11 h-11 rounded-full bg-surface-raised" />
+                        <div className="flex items-start gap-4">
+                          <div className="flex flex-col items-center gap-2 shrink-0">
+                            <div className="w-12 h-12 rounded-full bg-surface-raised" />
+                            <div className="space-y-[3px] w-16">
+                              {[1,2,3,4,5].map((n) => <div key={n} className="h-1.5 bg-surface-raised rounded" />)}
+                            </div>
+                          </div>
                           <div className="flex-1">
-                            <div className="h-4 bg-surface-raised rounded w-2/3 mb-1.5" />
-                            <div className="h-3 bg-surface-raised rounded w-1/2" />
+                            <div className="h-4 bg-surface-raised rounded w-1/3 mb-2" />
+                            <div className="h-3 bg-surface-raised rounded w-2/3 mb-3" />
+                            <div className="h-3 bg-surface-raised rounded w-full mb-1.5" />
+                            <div className="h-3 bg-surface-raised rounded w-4/5" />
                           </div>
                         </div>
-                        <div className="h-3 bg-surface-raised rounded w-full mb-2" />
-                        <div className="h-3 bg-surface-raised rounded w-4/5" />
                       </div>
                     );
                   }
@@ -916,56 +1087,67 @@ function NewSessionWizard() {
                       }}
                       className={`text-left rounded-xl border p-4 transition-all animate-fade-in-up ${selected ? 'border-accent/40 bg-accent-muted' : 'border-border-subtle hover:border-border'}`}
                     >
-                      <div className="flex items-center gap-3 mb-3">
-                        <div className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-bold shrink-0" style={{ backgroundColor: color + '30', color }}>{initials}</div>
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-text-primary truncate">{persona.name}</div>
-                          <div className="text-xs text-text-secondary truncate">{persona.demographics.age} · {persona.demographics.occupation} · {persona.demographics.location}</div>
+                      <div className="flex items-start gap-4">
+                        {/* Left: Avatar + OCEAN bars */}
+                        <div className="flex flex-col items-center gap-2 shrink-0">
+                          <div className="w-12 h-12 rounded-full flex items-center justify-center text-sm font-bold" style={{ backgroundColor: color + '30', color }}>{initials}</div>
+                          <div className="space-y-[3px] w-16">
+                            {['O', 'C', 'E', 'A', 'N'].map((trait, ti) => {
+                              const vals = [persona.personality.openness, persona.personality.conscientiousness, persona.personality.extraversion, persona.personality.agreeableness, persona.personality.neuroticism];
+                              return (
+                                <div key={trait} className="flex items-center gap-1">
+                                  <span className="text-[9px] text-text-muted w-3 font-mono">{trait}</span>
+                                  <div className="flex-1 h-1.5 rounded-full bg-surface-raised overflow-hidden">
+                                    <div className="h-full rounded-full" style={{ width: `${vals[ti] * 10}%`, backgroundColor: color }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Right: Name, demographics, background */}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-baseline gap-2 mb-1">
+                            <span className="text-sm font-semibold text-text-primary">{persona.name}</span>
+                            <span className="text-xs text-text-tertiary">
+                              {persona.demographics.age} · {persona.demographics.gender} · {persona.demographics.ethnicity}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-text-secondary mb-2">
+                            <span>{persona.demographics.occupation}</span>
+                            <span>{persona.demographics.location} ({persona.demographics.locationType})</span>
+                            {persona.demographics.familyStatus !== 'unspecified' && <span>{persona.demographics.familyStatus}</span>}
+                            <span>{persona.demographics.education}</span>
+                            <span>{persona.demographics.income}</span>
+                          </div>
+                          <p className="text-xs text-text-secondary leading-relaxed">{persona.background}</p>
                         </div>
                       </div>
-                      <div className="flex gap-1.5 mb-3">
-                        {['O', 'C', 'E', 'A', 'N'].map((trait, ti) => {
-                          const vals = [persona.personality.openness, persona.personality.conscientiousness, persona.personality.extraversion, persona.personality.agreeableness, persona.personality.neuroticism];
-                          return (
-                            <div key={trait} className="flex-1">
-                              <div className="text-[9px] text-text-muted text-center mb-0.5">{trait}</div>
-                              <div className="h-1.5 rounded-full bg-surface-raised overflow-hidden">
-                                <div className="h-full rounded-full" style={{ width: `${vals[ti] * 10}%`, backgroundColor: color }} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <p className="text-xs text-text-secondary leading-relaxed line-clamp-3">{persona.background}</p>
                     </button>
                   );
                 })}
 
-                {/* Add Another Persona buttons */}
-                {!isGenerating && revealedCount >= personas.length && (() => {
-                  const isOdd = personas.length % 2 !== 0;
-                  const addButtons = isOdd ? 1 : 2;
-                  return Array.from({ length: addButtons }, (_, btnIdx) => (
-                    <button
-                      key={`add-${btnIdx}`}
-                      onClick={() => handleAddPersona(personas.length + btnIdx)}
-                      disabled={isAddingPersona !== null}
-                      className="rounded-xl border-2 border-dashed border-border hover:border-accent/40 hover:bg-accent-muted/30 p-4 transition-all flex flex-col items-center justify-center gap-2 min-h-[140px] disabled:opacity-50"
-                    >
-                      {isAddingPersona === personas.length + btnIdx ? (
-                        <>
-                          <svg className="animate-spin h-6 w-6 text-accent" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-                          <span className="text-xs text-accent">Generating...</span>
-                        </>
-                      ) : (
-                        <>
-                          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-text-muted"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
-                          <span className="text-xs text-text-tertiary">Add Another Persona</span>
-                        </>
-                      )}
-                    </button>
-                  ));
-                })()}
+                {/* Add Another Persona button */}
+                {!isGenerating && revealedCount >= personas.length && (
+                  <button
+                    onClick={() => handleAddPersona(personas.length)}
+                    disabled={isAddingPersona !== null}
+                    className="rounded-xl border-2 border-dashed border-border hover:border-accent/40 hover:bg-accent-muted/30 p-4 transition-all flex items-center justify-center gap-2 min-h-[60px] disabled:opacity-50"
+                  >
+                    {isAddingPersona !== null ? (
+                      <>
+                        <svg className="animate-spin h-5 w-5 text-accent" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
+                        <span className="text-xs text-accent">Generating...</span>
+                      </>
+                    ) : (
+                      <>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-text-muted"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+                        <span className="text-xs text-text-tertiary">Add Another Persona</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -973,7 +1155,7 @@ function NewSessionWizard() {
           <div className="flex justify-between mt-8">
             <button onClick={goBack} className="rounded-lg border border-border px-6 py-2.5 text-sm text-text-secondary hover:text-text-primary transition-colors">Back</button>
             <button onClick={goNext} disabled={selectedPersonaIds.size === 0} className="rounded-lg bg-accent px-6 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-colors disabled:opacity-40 flex items-center gap-2">
-              Continue <ArrowIcon />
+              {`Continue with ${selectedPersonaIds.size} Selected Participant${selectedPersonaIds.size !== 1 ? 's' : ''}`} <ArrowIcon />
             </button>
           </div>
         </div>
@@ -993,13 +1175,36 @@ function NewSessionWizard() {
 
           {mode === 'live' ? (
             <>
-              <button
-                onClick={handleGenerateQuestions}
-                disabled={isGeneratingQuestions}
-                className="rounded-lg bg-accent-warm/20 border border-accent-warm/30 px-4 py-2 text-sm text-accent-warm hover:bg-accent-warm/30 transition-colors mb-6 flex items-center gap-2"
-              >
-                {isGeneratingQuestions ? 'Generating...' : 'Auto-generate questions from objectives'}
-              </button>
+              <div className="flex gap-2 mb-6">
+                <button
+                  onClick={handleGenerateQuestions}
+                  disabled={isGeneratingQuestions}
+                  className="rounded-lg bg-accent-warm/20 border border-accent-warm/30 px-4 py-2 text-sm text-accent-warm hover:bg-accent-warm/30 transition-colors flex items-center gap-2"
+                >
+                  {isGeneratingQuestions ? 'Generating...' : 'Auto-generate from objectives'}
+                </button>
+                <label className={`rounded-lg border border-border px-4 py-2 text-sm text-text-secondary hover:text-text-primary hover:border-accent/40 transition-colors flex items-center gap-2 cursor-pointer ${isImportingQuestions ? 'opacity-50 pointer-events-none' : ''}`}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+                  {isImportingQuestions ? 'Importing...' : 'Import from document'}
+                  <input
+                    type="file"
+                    accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        handleImportQuestions(file);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+              {importError && (
+                <div className="rounded-lg border border-danger/30 bg-danger/10 p-3 mb-4">
+                  <p className="text-xs text-danger">{importError}</p>
+                </div>
+              )}
 
               {(['warmUpQuestions', 'transitionQuestions', 'keyQuestions', 'closingQuestions'] as const).map((section) => {
                 const labels: Record<string, string> = {
@@ -1082,6 +1287,15 @@ function NewSessionWizard() {
               <span className="text-sm text-text-secondary">Objectives</span>
               <span className="text-sm text-text-primary">{objectives.filter(Boolean).length}</span>
             </div>
+            {materials.length > 0 && (
+              <div className="flex justify-between">
+                <span className="text-sm text-text-secondary">Materials</span>
+                <span className="text-sm text-text-primary">
+                  {materials.length} file{materials.length !== 1 ? 's' : ''}{' '}
+                  ({materials.filter(m => m.fileType === 'image').length} image{materials.filter(m => m.fileType === 'image').length !== 1 ? 's' : ''})
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Model selection — compact, in review step */}

@@ -6,6 +6,7 @@ import { detectAgreementCascade, generateBehavioralNudge } from '@/lib/simulatio
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import type { Persona } from '@/types/persona';
 import type { Message } from '@/types/session';
+import type { UploadedMaterial } from '@/types/materials';
 
 interface ChatRequest {
   moderatorMessage: string;
@@ -14,6 +15,7 @@ interface ChatRequest {
   modelId: string;
   temperature?: number;
   topic: string;
+  materials?: UploadedMaterial[];
 }
 
 function getParticipantTemperature(persona: Persona, baseTemp?: number): number {
@@ -35,7 +37,11 @@ export async function POST(req: NextRequest) {
   }
 
   const body: ChatRequest = await req.json();
-  const { moderatorMessage, participants, conversationHistory, modelId, temperature, topic } = body;
+  const { moderatorMessage, participants, conversationHistory, modelId, temperature, topic, materials } = body;
+
+  // Split materials into text (for system prompt) and images (for multi-modal messages)
+  const textMaterials = materials?.filter((m) => m.fileType !== 'image') ?? [];
+  const imageMaterials = materials?.filter((m) => m.fileType === 'image') ?? [];
 
   const orderedParticipants = getResponseOrder(participants);
   const encoder = new TextEncoder();
@@ -48,7 +54,8 @@ export async function POST(req: NextRequest) {
         for (const participant of orderedParticipants) {
           // Signal participant start
           controller.enqueue(encoder.encode(
-            `event: participant-start\ndata: ${JSON.stringify({
+            `data: ${JSON.stringify({
+              type: 'participant-start',
               participantId: participant.id,
               participantName: participant.name,
             })}\n\n`,
@@ -57,16 +64,18 @@ export async function POST(req: NextRequest) {
           // Build system prompt with behavioral nudges
           const cascade = detectAgreementCascade(roundMessages);
           const nudge = generateBehavioralNudge(participant, cascade, roundMessages);
-          const basePrompt = buildPersonaSystemPrompt(participant, topic);
+          const basePrompt = buildPersonaSystemPrompt(participant, topic, textMaterials.length > 0 ? textMaterials : undefined);
           const opinionSeed = buildHiddenOpinionSeed(participant, topic);
           const systemPrompt = basePrompt + opinionSeed + (nudge ? `\n\n${nudge}` : '');
 
-          // Build context with conversation history + current round
+          // Build context with conversation history + current round + optional images
           const messages = buildParticipantContext(
             systemPrompt,
             conversationHistory,
             moderatorMessage,
             roundMessages,
+            30,
+            imageMaterials.length > 0 ? imageMaterials : undefined,
           );
 
           // Stream response from OpenRouter — per-participant temperature variation
@@ -96,7 +105,8 @@ export async function POST(req: NextRequest) {
               if (content) {
                 fullResponse += content;
                 controller.enqueue(encoder.encode(
-                  `event: content\ndata: ${JSON.stringify({
+                  `data: ${JSON.stringify({
+                    type: 'content',
                     participantId: participant.id,
                     content,
                   })}\n\n`,
@@ -119,17 +129,19 @@ export async function POST(req: NextRequest) {
           });
 
           controller.enqueue(encoder.encode(
-            `event: participant-end\ndata: ${JSON.stringify({
+            `data: ${JSON.stringify({
+              type: 'participant-end',
               participantId: participant.id,
             })}\n\n`,
           ));
         }
 
-        controller.enqueue(encoder.encode('event: done\ndata: {}\n\n'));
+        controller.enqueue(encoder.encode('data: {"type":"done"}\n\n'));
       } catch (error) {
         controller.enqueue(encoder.encode(
-          `event: error\ndata: ${JSON.stringify({
-            error: error instanceof Error ? error.message : 'Unknown error',
+          `data: ${JSON.stringify({
+            type: 'error',
+            message: error instanceof Error ? error.message : 'Unknown error',
           })}\n\n`,
         ));
       } finally {

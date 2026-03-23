@@ -11,8 +11,9 @@ export async function generatePersonas(
   constraints: PersonaConstraints,
   count: number,
   topic?: string,
+  existingNames?: string[],
 ): Promise<Persona[]> {
-  const prompt = buildPersonaGenerationPrompt(constraints, count, topic);
+  const prompt = buildPersonaGenerationPrompt(constraints, count, topic, existingNames);
 
   const response = await chatCompletion(apiKey, {
     model: modelId,

@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback, useState, useMemo } from 'react';
 import { useSessionStore } from '@/stores/session-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { ChatMessage } from './ChatMessage';
 import { ChatInput } from './ChatInput';
 import { TypingIndicator } from './TypingIndicator';
+import type { LiveSessionConfig } from '@/types/session';
 
 interface ChatInterfaceProps {
   sessionId: string;
@@ -25,7 +26,10 @@ function buildColorMap(participants: { id: string }[]): Record<string, number> {
 
 export function ChatInterface({ sessionId }: ChatInterfaceProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
 
   // ---- Store subscriptions ----
   const currentSession = useSessionStore((s) => s.currentSession);
@@ -51,10 +55,88 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
   const activeColorIndex = activeParticipantId ? (colorMap[activeParticipantId] ?? 0) : 0;
   const activeColor = `var(--p${activeColorIndex + 1})`;
 
-  // ---- Auto-scroll ----
+  // ---- Question Queue ----
+  const sessionStructure = currentSession?.config.mode === 'live'
+    ? (currentSession.config as LiveSessionConfig).sessionStructure
+    : null;
+
+  const allQuestions = useMemo(() => {
+    if (!sessionStructure) return [];
+    return [
+      ...sessionStructure.warmUpQuestions.map((q) => ({ q, phase: 'Warm-Up' })),
+      ...sessionStructure.transitionQuestions.map((q) => ({ q, phase: 'Transition' })),
+      ...sessionStructure.keyQuestions.map((q) => ({ q, phase: 'Key' })),
+      ...sessionStructure.closingQuestions.map((q) => ({ q, phase: 'Closing' })),
+    ].filter((item) => item.q.trim() !== '');
+  }, [sessionStructure]);
+
+  // Derive used questions from moderator messages (persists across refresh)
+  const usedQuestionIndices = useMemo(() => {
+    const indices = new Set<number>();
+    const moderatorContents = messages
+      .filter((m) => m.role === 'moderator')
+      .map((m) => m.content);
+    allQuestions.forEach((item, index) => {
+      if (moderatorContents.includes(item.q)) {
+        indices.add(index);
+      }
+    });
+    return indices;
+  }, [messages, allQuestions]);
+
+  const remainingQuestions = allQuestions
+    .map((item, index) => ({ ...item, index }))
+    .filter((item) => !usedQuestionIndices.has(item.index));
+
+  // ---- Smart auto-scroll ----
+  // Only auto-scroll if user is at/near the bottom
   useEffect(() => {
+    if (!isUserScrolledUp) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, isStreaming, isUserScrolledUp, messages[messages.length - 1]?.content]);
+
+  // Detect scroll position to determine if user has scrolled up
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const handleScroll = () => {
+      const { scrollTop, scrollHeight, clientHeight } = container;
+      // Consider "at bottom" if within 80px of the bottom
+      const atBottom = scrollHeight - scrollTop - clientHeight < 80;
+      setIsUserScrolledUp(!atBottom);
+    };
+
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    return () => container.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, isStreaming, messages[messages.length - 1]?.content]);
+    setIsUserScrolledUp(false);
+  }, []);
+
+  // ---- Pause / Resume handlers ----
+  const handlePause = useCallback(() => {
+    // Abort the in-flight request
+    abortRef.current?.abort();
+    abortRef.current = null;
+
+    // Finalize any currently-streaming message so partial text is preserved
+    if (activeParticipantId) {
+      finalizeStreamingMessage(activeParticipantId);
+    }
+
+    setStreaming(false);
+    setActiveParticipant(null, null);
+    setIsPaused(true);
+    persistCurrentSession();
+  }, [activeParticipantId, finalizeStreamingMessage, setStreaming, setActiveParticipant, persistCurrentSession]);
+
+  const handleResume = useCallback(() => {
+    setIsPaused(false);
+  }, []);
 
   // ---- Cleanup on unmount ----
   useEffect(() => {
@@ -67,6 +149,9 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
   const handleSend = useCallback(
     async (text: string) => {
       if (!currentSession) return;
+
+      // Clear paused state when sending a new message
+      setIsPaused(false);
 
       // 1. Add the moderator message
       addMessage({
@@ -91,19 +176,15 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
             ...(apiKey ? { 'x-openrouter-key': apiKey } : {}),
           },
           body: JSON.stringify({
-            sessionId: currentSession.id,
-            config: currentSession.config,
-            messages: [
-              ...currentSession.messages,
-              // Include the message we just added (it may not be in the store snapshot yet)
-              {
-                id: 'pending',
-                sessionId: currentSession.id,
-                role: 'moderator' as const,
-                content: text,
-                timestamp: new Date().toISOString(),
-              },
-            ],
+            moderatorMessage: text,
+            participants: currentSession.config.personas,
+            conversationHistory: currentSession.messages,
+            modelId: currentSession.config.modelId,
+            temperature: currentSession.config.temperature,
+            topic: currentSession.config.topic,
+            ...(currentSession.config.materials && currentSession.config.materials.length > 0 && {
+              materials: currentSession.config.materials,
+            }),
           }),
           signal: controller.signal,
         });
@@ -226,12 +307,14 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
   return (
     <div className="flex flex-col h-full">
       {/* Messages area */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4 relative">
         {messages.length === 0 && (
           <div className="flex items-center justify-center h-full">
             <div className="text-center space-y-2">
               <p className="text-sm text-text-tertiary">
-                No messages yet. Start the discussion by sending a message.
+                {allQuestions.length > 0
+                  ? 'Your discussion questions are ready below. Click one to start the session!'
+                  : 'No messages yet. Start the discussion by sending a message.'}
               </p>
             </div>
           </div>
@@ -259,6 +342,72 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
         <div ref={messagesEndRef} />
       </div>
 
+      {/* Jump to present — shown when user has scrolled up */}
+      {isUserScrolledUp && messages.length > 0 && (
+        <div className="flex justify-center -mt-12 relative z-10 pointer-events-none">
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="
+              pointer-events-auto
+              flex items-center gap-1.5 px-3 py-1.5 rounded-full
+              bg-surface-overlay/90 backdrop-blur-sm border border-border
+              text-text-secondary text-xs font-medium
+              hover:text-text-primary hover:border-accent/50
+              shadow-lg transition-all duration-200
+              animate-fade-in-up
+            "
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+            Jump to present
+          </button>
+        </div>
+      )}
+
+      {/* Pause / Resume bar */}
+      {(isStreaming || isPaused) && (
+        <div className="border-t border-border-subtle px-4 py-2 bg-surface flex items-center justify-center">
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={handlePause}
+              className="
+                flex items-center gap-2 px-4 py-1.5 rounded-lg
+                border border-accent-warm/40 bg-accent-warm/10
+                text-accent-warm text-xs font-medium
+                hover:bg-accent-warm/20 hover:border-accent-warm/60
+                transition-colors duration-150
+              "
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="5" y="3" width="5" height="18" rx="1" />
+                <rect x="14" y="3" width="5" height="18" rx="1" />
+              </svg>
+              Pause Discussion
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleResume}
+              className="
+                flex items-center gap-2 px-4 py-1.5 rounded-lg
+                border border-accent/40 bg-accent/10
+                text-accent text-xs font-medium
+                hover:bg-accent/20 hover:border-accent/60
+                transition-colors duration-150
+              "
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+              Resume Discussion
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Input area */}
       <div className="border-t border-border-subtle px-4 py-3 bg-surface">
         <ChatInput
@@ -269,6 +418,11 @@ export function ChatInterface({ sessionId }: ChatInterfaceProps) {
               ? 'Waiting for responses...'
               : 'Ask a question or follow up...'
           }
+          questionQueue={remainingQuestions.map((q) => ({
+            text: q.q,
+            phase: q.phase,
+          }))}
+          totalQuestions={allQuestions.length}
         />
       </div>
     </div>
